@@ -242,6 +242,19 @@ GRUB_DEFAULT="${GRUB_SUBMENU}>${INSTALL_ENTRY}"
 OUT_ISO="${OUT_ISO:-$HERE/$(basename "$SRC_ISO" .iso)_${ROLE_TAG}_UNATTENDED.iso}"
 alog init "Output ISO: $OUT_ISO"
 
+# ---- extract the stock kickstart; refuse 13.2+ ISOs --------------------------
+alog extract "Extracting stock kickstart $KS_ISO_PATH from the ISO"
+xorriso -osirrox on -indev "$SRC_ISO" -extract "$KS_ISO_PATH" "$WORK/stock-ks.cfg" >/dev/null 2>&1 \
+  || die "could not extract $KS_ISO_PATH from the ISO (is this the right ISO for role '$ROLE'?)"
+[ -s "$WORK/stock-ks.cfg" ] || die "extracted stock kickstart is empty: $KS_ISO_PATH"
+
+# 13.2+ kickstarts install veeam-apply-init-config, which applies a JSON
+# veeamhostmanager-init.cfg; this kit writes the 13.0/13.1 vbr_init.cfg format.
+if grep -qE 'veeam-apply-init-config|veeamhostmanager-init\.cfg' "$WORK/stock-ks.cfg"; then
+  BUILD_ID_SEEN="$(sed -n 's/^BUILD_ID="\{0,1\}\([0-9.]*\)"\{0,1\}$/\1/p' "$WORK/stock-ks.cfg" | head -1)"
+  die "unsupported ISO: $(basename "$SRC_ISO") (build ${BUILD_ID_SEEN:-unknown}) uses the Veeam 13.2+ answer-file format (veeamhostmanager-init.cfg). This kit builds 13.0 and 13.1 ISOs only; no ISO was built."
+fi
+
 # ---- validate the FILLED block template (fast-fail before touching the ISO) --
 # Refuse to build while real placeholder tokens remain (<<SET_FOO>>/<<GENERATE_FOO>>),
 # ignoring the instructional comments that mention <<SET_...>>/<<GENERATE_...>>.
@@ -324,11 +337,8 @@ fi
 # (SUDO + WORK are set up earlier, before model detection; cleanup + the
 # SUCCESS/FAILURE result line are handled by on_exit, trapped above.)
 
-# ---- derive the kickstart FROM the source ISO -------------------------------
-alog extract "Extracting stock kickstart $KS_ISO_PATH from the ISO and inserting the unattended block"
-xorriso -osirrox on -indev "$SRC_ISO" -extract "$KS_ISO_PATH" "$WORK/stock-ks.cfg" >/dev/null 2>&1 \
-  || die "could not extract $KS_ISO_PATH from the ISO (is this the right ISO for role '$ROLE'?)"
-[ -s "$WORK/stock-ks.cfg" ] || die "extracted stock kickstart is empty: $KS_ISO_PATH"
+# ---- insert the unattended block into the stock kickstart -------------------
+alog extract "Inserting the unattended block into the stock kickstart"
 
 BLOCK_FILE="$BLOCK_FILE" STOCK="$WORK/stock-ks.cfg" DST="$WORK/derived-ks.cfg" \
 HOST_PREFIX="$HOST_PREFIX" CUSTOM_POST="$CUSTOM_POST" \

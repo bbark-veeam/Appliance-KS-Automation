@@ -43,6 +43,13 @@ fed it and handles each correctly (both are fully supported):
 
 VSA (`vsa`/`vbem`) is a separate ISO/product and is identical across 13.0/13.1.
 
+### Supported appliance versions: 13.0 and 13.1 only
+
+Veeam 13.2 replaced the first-boot answer file this kit writes (`vbr_init.cfg`) with a
+new JSON format (`veeamhostmanager-init.cfg`). The kit detects a 13.2 or later ISO from its
+kickstart and **refuses to build**, so it never produces an ISO whose unattended
+configuration would not apply. 13.0 and 13.1 ISOs are unaffected.
+
 ## Verify your download
 
 This tool handles credentials and connects over SSH, so confirm the kit you
