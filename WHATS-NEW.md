@@ -3,6 +3,13 @@
 Current version: see `VERSION`. Newest changes first. Each release is packaged as a
 versioned, retained build (see `builds/`).
 
+## New changes — 2026-11-30 (v2.2.2)
+- **The kit now refuses Veeam 13.2 and later ISOs instead of building them.** Veeam 13.2 replaced the first-boot answer file this kit writes (`vbr_init.cfg`) with a new JSON format (`veeamhostmanager-init.cfg`). Until now the kit would still have built a 13.2 ISO without complaint, because the parts of the stock kickstart it edits are unchanged, but the unattended configuration in that ISO would not be in the format 13.2 applies.
+  - `build-appliance-iso.sh` now reads the stock kickstart first and stops with `unsupported ISO: … uses the Veeam 13.2+ answer-file format` before any credentials are checked or anything is written. Every way of building (the graphical builder, `make-golden-iso.sh`, remote and WSL builds) goes through this check.
+  - **Detection is by the ISO's content, not its file name or version number**, the same way the kit already tells 13.0 and 13.1 apart.
+  - **13.0 and 13.1 ISOs are unaffected.** Verified: every 13.0.2.29 and 13.1.0.411 stock kickstart the kit has a baseline for passes the check, and real 13.0 / 13.1 VSA and VIA ISOs still reach the build steps that follow it. Nothing about how a 13.0 or 13.1 ISO is assembled has changed.
+  - If you use `make-golden-iso.sh` (or the graphical builder) with a 13.2 ISO, it still asks for your settings and writes that run's secrets file before the build step refuses the ISO, just as with any other failed build. No ISO is built; delete the `veeam-<role>-secrets-*.txt` file from that run.
+
 ## New changes — 2026-09-28 (v2.2.1)
 - **The graphical builder now confirms your bring-your-own MFA keys and recovery token, and checks them as you type.** Under **Advanced -> "Bring your own MFA keys / recovery token"**, each of the three values (veeamadmin MFA key, veeamso MFA key, veeamso recovery token) now has a **confirm box**, and a status note beside it reports **as you type** whether the value is the right format and whether the two entries match. **Build** stays disabled until they do.
   - **Why it matters:** these fields are masked (v2.1.1), so you cannot check a typo on screen — and a format check alone cannot catch a value that is *well-formed but wrong*. Mistype one character of a 16-character Base32 MFA key and it is still valid Base32, so the old check passed it. Because one golden ISO deploys to many appliances, a wrong MFA seed means **every appliance built from that ISO fails MFA at first login**, and you only find out at that point. Re-entering the value catches it before the build starts.
