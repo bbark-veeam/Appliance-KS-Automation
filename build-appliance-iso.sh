@@ -21,6 +21,12 @@
 #   * consolidated (13.1+): ONE JEOS install (proxy-ks.cfg); the role is chosen at
 #     FIRST BOOT via applianceRole.* in vbr_init.cfg, and grub is disk-topology
 #     (Standard multi-disk / Single-disk) — so --disk-layout is REQUIRED there.
+# ANSWER-FILE FORMAT, auto-detected from the stock kickstart:
+#   * ini  (13.0/13.1): the unattended block's /etc/veeam/vbr_init.cfg + the kit's
+#     own veeam-init.service, inserted as-is.
+#   * json (13.2+): the stock kickstart installs veeam-apply-init-config; the block's
+#     vbr_init.cfg values are translated to /opt/veeam/hostmanager/veeamhostmanager-init.cfg
+#     (JSON) and the stock veeam-init-config.service applies it.
 # VSA (vsa/vbem) is unchanged across both and never branches on model.
 #
 # VERSION-AGNOSTIC BY DESIGN. Nothing build-specific is shipped. At build time
@@ -242,18 +248,26 @@ GRUB_DEFAULT="${GRUB_SUBMENU}>${INSTALL_ENTRY}"
 OUT_ISO="${OUT_ISO:-$HERE/$(basename "$SRC_ISO" .iso)_${ROLE_TAG}_UNATTENDED.iso}"
 alog init "Output ISO: $OUT_ISO"
 
-# ---- extract the stock kickstart; refuse 13.2+ ISOs --------------------------
+# ---- extract the stock kickstart; detect the answer-file format --------------
 alog extract "Extracting stock kickstart $KS_ISO_PATH from the ISO"
 xorriso -osirrox on -indev "$SRC_ISO" -extract "$KS_ISO_PATH" "$WORK/stock-ks.cfg" >/dev/null 2>&1 \
   || die "could not extract $KS_ISO_PATH from the ISO (is this the right ISO for role '$ROLE'?)"
 [ -s "$WORK/stock-ks.cfg" ] || die "extracted stock kickstart is empty: $KS_ISO_PATH"
 
 # 13.2+ kickstarts install veeam-apply-init-config, which applies a JSON
-# veeamhostmanager-init.cfg; this kit writes the 13.0/13.1 vbr_init.cfg format.
-if grep -qE 'veeam-apply-init-config|veeamhostmanager-init\.cfg' "$WORK/stock-ks.cfg"; then
-  BUILD_ID_SEEN="$(sed -n 's/^BUILD_ID="\{0,1\}\([0-9.]*\)"\{0,1\}$/\1/p' "$WORK/stock-ks.cfg" | head -1)"
-  die "unsupported ISO: $(basename "$SRC_ISO") (build ${BUILD_ID_SEEN:-unknown}) uses the Veeam 13.2+ answer-file format (veeamhostmanager-init.cfg). This kit builds 13.0 and 13.1 ISOs only; no ISO was built."
+# /opt/veeam/hostmanager/veeamhostmanager-init.cfg at first boot. 13.0/13.1 take
+# /etc/veeam/vbr_init.cfg, applied by the kit's own first-boot service.
+BUILD_ID_SEEN="$(sed -n 's/^BUILD_ID="\{0,1\}\([0-9.]*\)"\{0,1\}$/\1/p' "$WORK/stock-ks.cfg" | head -1)"
+if grep -q 'veeam-apply-init-config' "$WORK/stock-ks.cfg"; then
+  INIT_FORMAT="json"
+  grep -q '/opt/veeam/hostmanager/veeamhostmanager-init.cfg' "$WORK/stock-ks.cfg" \
+    || die "unrecognized 13.2+ kickstart: $KS_ISO_PATH installs veeam-apply-init-config but does not reference /opt/veeam/hostmanager/veeamhostmanager-init.cfg; update the kit"
+elif grep -q 'veeamhostmanager-init\.cfg' "$WORK/stock-ks.cfg"; then
+  die "unrecognized kickstart: $KS_ISO_PATH references veeamhostmanager-init.cfg without veeam-apply-init-config; update the kit"
+else
+  INIT_FORMAT="ini"
 fi
+alog init "Answer-file format: $INIT_FORMAT (stock build ${BUILD_ID_SEEN:-unknown})"
 
 # ---- validate the FILLED block template (fast-fail before touching the ISO) --
 # Refuse to build while real placeholder tokens remain (<<SET_FOO>>/<<GENERATE_FOO>>),
@@ -341,19 +355,86 @@ fi
 alog extract "Inserting the unattended block into the stock kickstart"
 
 BLOCK_FILE="$BLOCK_FILE" STOCK="$WORK/stock-ks.cfg" DST="$WORK/derived-ks.cfg" \
-HOST_PREFIX="$HOST_PREFIX" CUSTOM_POST="$CUSTOM_POST" \
+HOST_PREFIX="$HOST_PREFIX" CUSTOM_POST="$CUSTOM_POST" INIT_FORMAT="$INIT_FORMAT" \
 APPLIANCE_ROLE="$APPLIANCE_ROLE" APPLIANCE_ISCSI="$APPLIANCE_ISCSI" python3 - <<'PY'
-import os, re
+import os, re, json
 stock = open(os.environ['STOCK']).read()
 block = open(os.environ['BLOCK_FILE']).read()
+
+def json_block(block, arole, aiscsi):
+    """13.2+: translate the filled vbr_init.cfg heredoc into the JSON answer file."""
+    m = re.search(r"(?ms)^cat << 'VEEAM_INIT_CFG_EOF' >> /etc/veeam/vbr_init\.cfg\n(.*?)^VEEAM_INIT_CFG_EOF$", block)
+    if not m:
+        raise SystemExit("ERROR: could not find the vbr_init.cfg heredoc in the unattended block — block template changed.")
+    vals = {}
+    for ln in m.group(1).splitlines():
+        if not ln.strip() or ln.lstrip().startswith('#'):
+            continue
+        k, sep, v = ln.partition('=')
+        if not sep:
+            raise SystemExit("ERROR: unattended block line is not key=value: %r" % ln)
+        vals[k.strip()] = v
+    def b(k):
+        v = vals.get(k)
+        if v not in ('true', 'false'):
+            raise SystemExit("ERROR: %s must be true or false for a 13.2+ build (got %r)" % (k, v))
+        return v == 'true'
+    def req(k):
+        v = vals.get(k)
+        if v is None or v == '':
+            raise SystemExit("ERROR: %s is missing or empty in the unattended block" % k)
+        return v
+    known = {'veeamadmin.password', 'veeamadmin.mfaSecretKey', 'veeamadmin.isMfaEnabled',
+             'veeamso.password', 'veeamso.mfaSecretKey', 'veeamso.isMfaEnabled',
+             'veeamso.recoveryToken', 'veeamso.isEnabled', 'ntp.servers', 'ntp.runSync',
+             'vbr_control.runInitIso', 'vbr_control.runStart'}
+    unknown = sorted(set(vals) - known)
+    if unknown:
+        raise SystemExit("ERROR: no 13.2 answer-file mapping for: %s — remove them or update the kit" % ", ".join(unknown))
+    cfg = {}
+    if arole:
+        cfg['applianceRole'] = {'role': arole, 'iSCSI': aiscsi == 'true'}
+    cfg['veeamadmin'] = {'password': req('veeamadmin.password'),
+                         'mfaSecretKey': req('veeamadmin.mfaSecretKey'),
+                         'isMfaEnabled': b('veeamadmin.isMfaEnabled')}
+    if b('veeamso.isEnabled'):
+        cfg['veeamso'] = {'password': req('veeamso.password'),
+                          'mfaSecretKey': req('veeamso.mfaSecretKey'),
+                          'recoveryToken': req('veeamso.recoveryToken'),
+                          'isMfaEnabled': b('veeamso.isMfaEnabled')}
+    else:
+        cfg['veeamso'] = {'isEnabled': False}
+    servers = [x.strip() for x in req('ntp.servers').split(',') if x.strip()]
+    if not servers:
+        raise SystemExit("ERROR: ntp.servers has no server names")
+    run_sync = b('ntp.runSync')
+    cfg['ntp'] = {'servers': servers, 'runSync': run_sync}
+    if not run_sync:
+        cfg['ntp']['strict'] = False
+    body = json.dumps(cfg, indent=2, ensure_ascii=False)
+    term = 'VEEAM_INIT_JSON_EOF'
+    if any(l.strip() == term for l in body.splitlines()):
+        raise SystemExit("ERROR: answer file content collides with the heredoc terminator")
+    return ("\n\n###############################################################################\n"
+            "# UNATTENDED DEPLOYMENT CONFIGURATION (Veeam 13.2+)\n"
+            "# Added block — NOT part of the stock Veeam kickstart. Writes the first-boot\n"
+            "# answer file; the stock veeam-init-config.service applies it at first boot and\n"
+            "# then shreds it.\n"
+            "###############################################################################\n"
+            "log \"Unattended: write first-boot answer file /opt/veeam/hostmanager/veeamhostmanager-init.cfg\"\n"
+            "mkdir -p /opt/veeam/hostmanager\n"
+            "cat << '%s' > /opt/veeam/hostmanager/veeamhostmanager-init.cfg\n%s\n%s\n"
+            "chmod 600 /opt/veeam/hostmanager/veeamhostmanager-init.cfg\n") % (term, body, term)
 # Consolidated (13.1+) VIA: the role is chosen at first boot, so add the two
 # applianceRole.* keys into the vbr_init.cfg heredoc (just before its terminator).
 arole = os.environ.get('APPLIANCE_ROLE', '').strip()
-if arole:
+if os.environ.get('INIT_FORMAT') == 'json':
+    block = json_block(block, arole, os.environ.get('APPLIANCE_ISCSI', 'false').strip() or 'false')
+elif arole:
     aiscsi = os.environ.get('APPLIANCE_ISCSI', 'false').strip() or 'false'
     add = ("# VIA host role (13.1+): applied at first boot by veeamhostmanager.\n"
            "applianceRole.role=%s\napplianceRole.iSCSI=%s\n" % (arole, aiscsi))
-    block, n = re.subn(r'(?m)^VEEAM_INIT_CFG_EOF$', add + "VEEAM_INIT_CFG_EOF", block, count=1)
+    block, n = re.subn(r'(?m)^VEEAM_INIT_CFG_EOF$', lambda _m: add + "VEEAM_INIT_CFG_EOF", block, count=1)
     if n != 1:
         raise SystemExit("ERROR: could not find the vbr_init.cfg heredoc terminator "
                          "(VEEAM_INIT_CFG_EOF) to inject applianceRole.* — block template changed.")
@@ -372,7 +453,7 @@ cnt = len(re.findall(r'(?m)^# post end$', stock))
 if cnt != 1:
     raise SystemExit("ERROR: expected exactly 1 '# post end' anchor in the stock "
                      "kickstart, found %d — stock layout changed; update the injector." % cnt)
-stock = re.sub(r'(?m)^# post end$', insert + "\n# post end", stock, count=1)
+stock = re.sub(r'(?m)^# post end$', lambda _m: insert + "\n# post end", stock, count=1)
 # Optional custom hostname prefix: rewrite the stock %pre network line in place.
 prefix = os.environ.get('HOST_PREFIX', '').strip()
 if prefix:
