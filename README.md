@@ -35,20 +35,22 @@ fed it and handles each correctly (both are fully supported):
 - **13.0 (legacy):** each VIA role ships its own kickstart (`proxy` / `vmware-proxy` /
   `hardened-repo-ks.cfg`) selected by a role-named boot menu. Unchanged behavior.
 - **13.1+ (consolidated):** the VIA/JEOS ISO carries **one `proxy-ks.cfg`**; the role is
-  applied at **first boot** via `applianceRole.role` + `applianceRole.iSCSI` in
-  `vbr_init.cfg`, and the boot menu is **disk-topology**, not role. For these ISOs you
+  applied at **first boot** via `applianceRole.role` + `applianceRole.iSCSI` in the
+  answer file (`vbr_init.cfg` on 13.1, `veeamhostmanager-init.cfg` on 13.2), and the boot menu is **disk-topology**, not role. For these ISOs you
   **must** pass **`--disk-layout standard|single`** (Standard multi-disk vs Single-disk) —
   it is required (no default) and rejected for 13.0 VIA / any VSA build. You still pick the
   same `--role`; the kit writes it into `applianceRole.*` for you.
 
 VSA (`vsa`/`vbem`) is a separate ISO/product and is identical across 13.0/13.1.
 
-### Supported appliance versions: 13.0 and 13.1 only
+### Supported appliance versions: 13.0, 13.1 and 13.2
 
-Veeam 13.2 replaced the first-boot answer file this kit writes (`vbr_init.cfg`) with a
-new JSON format (`veeamhostmanager-init.cfg`). The kit detects a 13.2 or later ISO from its
-kickstart and **refuses to build**, so it never produces an ISO whose unattended
-configuration would not apply. 13.0 and 13.1 ISOs are unaffected.
+Veeam 13.2 replaced the first-boot answer file. 13.0 and 13.1 read `/etc/veeam/vbr_init.cfg`
+(`key=value`); 13.2 reads `/opt/veeam/hostmanager/veeamhostmanager-init.cfg` (JSON) and ships
+its own first-boot service that applies it. The kit detects which one the source ISO expects
+from its stock kickstart and writes the matching format. You fill in the same settings either
+way, and the GUI, `make-golden-iso.sh` and `generate-secrets.sh` work the same for every
+version.
 
 ## Verify your download
 
@@ -257,6 +259,15 @@ interactive setup wizard is suppressed via `cockpit_auto_test_disable_init`.
 Mechanism verified against Veeam documentation (validated on the 13.0.2.29 and
 13.0.1.2067 ISOs).
 
+**On a 13.2 ISO** the kit instead writes your settings as JSON to
+`/opt/veeam/hostmanager/veeamhostmanager-init.cfg`, and adds no first-boot service of its own.
+The 13.2 kickstart already installs `veeam-init-config.service`, which applies that file at
+first boot, then shreds it. If the apply fails, the file is kept and the console shows the error;
+the log is `/var/log/veeam-init-config.log`. The `ntp`, `veeamadmin`, `veeamso` and (for VIA
+roles) `applianceRole` sections are the only ones written. When you choose to skip the NTP
+time-sync, the kit also sets `ntp.strict` to `false`, because on 13.2 an NTP failure otherwise
+stops the whole first-boot configuration.
+
 > **ISO version / compatibility.** The build is **version-agnostic**: it extracts
 > both the stock kickstart and grub.cfg from whatever ISO you feed it, inserts the
 > unattended block / patches grub, and names the output after that same source
@@ -388,10 +399,92 @@ install-time `%post` steps (see "Custom %post") — `make-golden-iso.sh` prompts
   DHCP isn't automatic — make sure a DHCP server/relay is configured on the segment, or
   the appliance comes up with no IP and first-boot config can't complete.)
 - The installer runs unattended, then **auto-reboots and ejects** the media. On
-  first boot, `veeam-init.service` applies the credentials and deletes the
-  plaintext answer file. Each VM gets a unique auto hostname (`vprx-<hash>` for
+  first boot, `veeam-init.service` (13.0/13.1) or the stock `veeam-init-config.service`
+  (13.2) applies the credentials and deletes the plaintext answer file. Each VM gets a unique auto hostname (`vprx-<hash>` for
   proxy, `vinf-<hash>` for vmware-proxy, `vlhr-<hash>` for hardened repo,
   `vbr-<hash>` for vsa, `vbem-<hash>` for vbem).
+
+### 5a. Veeam 13.2 only — static IP and hostname with a per-host network seed (optional)
+
+The golden ISO is shared by every appliance, so it cannot carry a per-appliance IP address.
+On **13.2** you can give each appliance its own static IP and hostname at first boot by
+attaching a second, tiny ISO (a cloud-init *seed*) next to the golden ISO. The golden ISO
+still supplies the accounts, MFA keys, NTP and role; the seed supplies only the network
+identity. Use it on networks without DHCP.
+
+> **⚠️ Create the DNS A record first.** Before you boot an appliance with a seed, create the
+> A record for its hostname (and its FQDN, if you use one) pointing at the static IP, on the
+> DNS server the seed names. During first boot the appliance waits for its own hostname to
+> resolve; without the record, every appliance stalls for about 5–6 minutes at the step
+> `Wait for DNS to resolve the host name` before it continues.
+
+Create three files on Linux or in WSL, one set per appliance (write them there rather than in
+a Windows editor, which can add Windows line endings):
+
+```bash
+mkdir -p ~/seed-lhr01 && cd ~/seed-lhr01
+
+cat > user-data <<'EOF'
+#cloud-config
+EOF
+
+cat > meta-data <<'EOF'
+instance-id: lhr01-001
+local-hostname: lhr01
+EOF
+
+cat > network-config <<'EOF'
+version: 2
+ethernets:
+  nic0:
+    match:
+      macaddress: "00:50:56:aa:bb:cc"
+    addresses: [192.168.10.21/24]
+    routes:
+      - to: 0.0.0.0/0
+        via: 192.168.10.1
+    nameservers:
+      addresses: [192.168.10.53]
+EOF
+
+xorriso -as mkisofs -output lhr01-seed.iso -volid cidata -joliet -rock user-data meta-data network-config
+```
+
+- **`user-data`** must exist but stays as the single line `#cloud-config`. The answer file is
+  in the golden ISO; do not add anything else here.
+- **`meta-data`:** `instance-id` must be unique per appliance, and must change if you rebuild
+  the seed after a failed first boot (e.g. `lhr01-002`). `local-hostname` replaces the kit's
+  `<prefix>-<hash>` hostname; leave that line out to keep the prefix-based name. Keep it to
+  15 characters or fewer if the appliance will join a Windows domain.
+- **`network-config`:** `macaddress` must be the MAC of the VM's network adapter, exactly. On
+  Hyper-V, set a static MAC on the adapter first (Hyper-V otherwise assigns one at first
+  start). The default gateway must be written `to: 0.0.0.0/0` (`default` is not accepted). Use
+  only the keys shown. **If anything in this file is wrong, the appliance silently falls back
+  to DHCP and still reports success**, so on a network without DHCP it comes up with no IPv4
+  address.
+- **Get the MAC exactly right — copy it from the hypervisor, don't retype it.** With a MAC
+  that matches no adapter, the appliance still finishes its configuration, but comes up with
+  no IPv4 address, and **Network** in the appliance console lists no adapter at all. That is
+  because cloud-init created a connection profile named `cloud-init nic0` for the MAC that
+  does not exist. Rebuilding the seed and rebooting does not help: after first boot the
+  appliance does not read the seed again. To fix it from the appliance console:
+  1. Sign in, press **Esc** to return to the main menu, select **Advanced network** and press
+     **Enter**. This opens the network connection editor.
+  2. Under **Ethernet**, select **`cloud-init nic0`**, then select **Delete**. Leave the real
+     adapter (for example `ens34`) alone. Quit the editor.
+  3. Open **Network** again. The adapter is now listed; set the static IP there.
+
+  Redeploying the appliance with a corrected seed (and a new `instance-id`) also works.
+- The ISO's volume label must be `cidata`.
+
+Deploy as in step 5, but attach the golden ISO as the **first** CD/DVD drive (boot from it)
+and the seed as the **second**. During installation the installer logs
+`No installation settings file on the cloud-init seed device, using the boot options` — this
+warning is **normal**: the seed deliberately carries no install settings, so the golden ISO's
+boot menu choice is used.
+
+The seed holds no credentials, but delete it and detach the drive after first boot anyway.
+On 13.0 and 13.1 this does not apply; assign static IPs after first boot.
 
 ### 6. Bring each appliance into service
 - **proxy / vmware-proxy / hardened-repo (VIA):** these don't run VBR themselves —
@@ -406,8 +499,13 @@ install-time `%post` steps (see "Custom %post") — `make-golden-iso.sh` prompts
 
 ### 7. Verify on a sample appliance
 ```bash
+# 13.0 / 13.1
 systemctl status veeam-init.service   # inactive (one-shot, disabled itself after running)
 ls /etc/veeam/vbr_init.cfg            # gone (deleted after credentials applied)
+# 13.2
+systemctl status veeam-init-config.service              # exited, status=0/SUCCESS
+ls /opt/veeam/hostmanager/veeamhostmanager-init.cfg     # gone (shredded after it was applied)
+tail /var/log/veeam-init-config.log                     # "Init configuration applied successfully"
 # then log in as veeamadmin / veeamso with the passwords from step 2
 ```
 Login expectations (confirmed by test):
@@ -469,6 +567,7 @@ sudo ./build-appliance-iso.sh --role proxy --custom-post ./my-firewall.sh /path/
   server) are handled out-of-band per the role's needs.
 - **Identity:** hostname/IP are per-host (DHCP at install; `%pre` derives a unique
   `<prefix>-<hash>` hostname — prefix is your choice, default `vprx`/`vlhr`/`vbr`
-  per role). Assign final identity (static IP, sequential names) post-boot via
-  IPAM / vSphere customization.
+  per role). On 13.0/13.1, assign final identity (static IP, sequential names) post-boot via
+  IPAM / vSphere customization. On 13.2 you can set a static IP and hostname at first boot
+  with a per-host network seed (step 5a).
 - **UEFI only** — these appliances do not boot in legacy BIOS mode.

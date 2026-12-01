@@ -11,6 +11,8 @@
 #   ./check-credentials.sh [file]
 #   default file: unattended-block.tmpl   (pre-build, the block you fill)
 #   e.g.  ./check-credentials.sh /mnt/proxy-ks.cfg   (derived ks on a mounted ISO)
+#   Reads both answer-file formats: vbr_init.cfg (13.0/13.1) and the JSON
+#   veeamhostmanager-init.cfg block a 13.2+ build writes.
 #
 # Checks (passwords): 15+ chars; upper+lower+digit+special; NO MORE THAN 4 of the
 # same class (U/L/D/S) in a row (maxclassrepeat=4) and NO MORE THAN 3 identical
@@ -64,11 +66,33 @@ if [ -z "$NO_LOG" ]; then
 fi
 
 KS="$KS" CRACKLIB="$(command -v cracklib-check || true)" python3 - <<'PY'
-import os, re, subprocess, sys
+import os, re, subprocess, sys, json
 ks = open(os.environ['KS']).read()
 crack = os.environ.get('CRACKLIB', '')
 
+# 13.2+ built kickstart: the answer file is a JSON heredoc. Flatten it to the same
+# dotted keys as vbr_init.cfg so one set of checks covers both formats.
+flat = None
+jm = re.search(r"(?ms)^cat << 'VEEAM_INIT_JSON_EOF' > /opt/veeam/hostmanager/veeamhostmanager-init\.cfg\n(.*?)^VEEAM_INIT_JSON_EOF$", ks)
+if jm:
+    try:
+        cfg = json.loads(jm.group(1))
+    except ValueError as e:
+        print("RESULT: NON-COMPLIANT — the 13.2 answer file is not valid JSON: %s" % e)
+        sys.exit(1)
+    flat = {}
+    for sec in ('veeamadmin', 'veeamso', 'ntp'):
+        for k, v in (cfg.get(sec) or {}).items():
+            if isinstance(v, bool):   v = 'true' if v else 'false'
+            elif isinstance(v, list): v = ','.join(map(str, v))
+            flat['%s.%s' % (sec, k)] = str(v)
+    if 'veeamso' in cfg:
+        flat.setdefault('veeamso.isEnabled', 'true')
+    print("note: checking the Veeam 13.2+ JSON answer file (veeamhostmanager-init.cfg)")
+
 def get(k):
+    if flat is not None:
+        return flat.get(k)
     m = re.search(r'^%s=(.*)$' % re.escape(k), ks, re.M)
     return m.group(1) if m else None
 
